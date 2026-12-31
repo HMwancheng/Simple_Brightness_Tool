@@ -298,7 +298,33 @@ namespace SimpleBrightness
         private void SystemEvents_UserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) {
             if (e.Category == UserPreferenceCategory.General || e.Category == UserPreferenceCategory.Desktop) {
                 RunOnUi(RefreshTrayIcon);
+                // 系统深浅色切换会以 General 类别广播；"跟随系统"时重新检测主题
+                RunOnUi(ApplySystemThemeIfChanged);
             }
+        }
+
+        /// <summary>
+        /// 跟随系统模式下重新检测深浅色；仅在主题实际变化时刷新 UI。
+        /// 控件颜色在构造时固定，控制中心需要重建；OSD 颜色为动态属性，重绘即可。
+        /// </summary>
+        private void ApplySystemThemeIfChanged() {
+            try {
+                if (config.ThemeMode != ThemeMode.System) return;
+                bool wasDark = ThemeManager.IsDarkMode;
+                ThemeManager.AutoDetectTheme();
+                if (ThemeManager.IsDarkMode == wasDark) return;
+
+                var main = Application.OpenForms.OfType<BrightnessForm>().FirstOrDefault();
+                if (main != null && !main.IsDisposed) {
+                    bool wasVisible = main.Visible;
+                    main.Close();
+                    if (wasVisible) ShowBrightnessWindow();
+                }
+
+                if (_osdForm != null && !_osdForm.IsDisposed && _osdForm.Visible) {
+                    _osdForm.Invalidate();
+                }
+            } catch { }
         }
         private void RefreshTrayIcon() {
             try { if (trayIcon != null) trayIcon.Icon = IconDrawer.LoadTrayIcon(config.TrayIconStyle); } catch { }
@@ -485,11 +511,15 @@ namespace SimpleBrightness
 
             // 系统事件可能来自非 UI 线程，先切回 UI 线程再操作窗口
             RunOnUi(() => {
-                // 关闭主窗口（异步，不阻塞）
+                // 关闭所有控制中心窗口（异步，不阻塞）。
+                // 隐藏但未销毁的旧实例也不能复用：其滑块列表来自打开时的快照，
+                // 复用会导致断开重连后的显示器不出现在控制中心
                 try {
-                    var form = Application.OpenForms.OfType<BrightnessForm>().FirstOrDefault();
-                    if (form != null && !form.IsDisposed && form.Visible)
-                        form.BeginInvoke(new Action(() => form.Close()));
+                    foreach (var openForm in Application.OpenForms.OfType<BrightnessForm>().ToList()) {
+                        if (openForm.IsDisposed) continue;
+                        try { openForm.BeginInvoke(new Action(() => openForm.Close())); }
+                        catch { try { openForm.Close(); } catch { } }
+                    }
                 } catch { }
 
                 // 旧 OSD 弹出层延迟销毁（异步，不阻塞）
@@ -873,10 +903,33 @@ namespace SimpleBrightness
         private void ShowBrightnessWindow() {
             var snapshot = SnapshotMonitors();
             var form = Application.OpenForms.OfType<BrightnessForm>().FirstOrDefault();
+            if (form != null && !form.IsDisposed && !OpenFormMatchesSnapshot(form, snapshot)) {
+                // 旧窗口的显示器列表已过期（如副屏断开重连后），丢弃重建
+                try { form.Close(); } catch { }
+                form = null;
+            }
             if (form == null || form.IsDisposed)
                 form = new BrightnessForm(snapshot, config, this, contextMenu);
             form.Show(); form.Activate();
             foreach(var m in snapshot) form.UpdateSlider(m.UniqueId, m.LastBrightness);
+        }
+
+        /// <summary>校验已打开控制中心的可见显示器序列与当前快照是否一致</summary>
+        private bool OpenFormMatchesSnapshot(BrightnessForm form, List<MonitorInfo> snapshot) {
+            var expected = new List<string>();
+            int idx = 0;
+            foreach (var m in snapshot) {
+                if (!IsMonitorHidden(m, idx)) expected.Add(m.UniqueId);
+                idx++;
+            }
+            if (expected.Count == 0) expected = snapshot.Select(m => m.UniqueId).ToList();
+
+            var current = form.VisibleMonitorIds;
+            if (current.Count != expected.Count) return false;
+            for (int i = 0; i < expected.Count; i++) {
+                if (current[i] != expected[i]) return false;
+            }
+            return true;
         }
 
         private void ShowSettings()
@@ -1604,24 +1657,51 @@ namespace SimpleBrightness
         }
 
         public static void SetPowerState(MonitorInfo monitor, bool turnOn, int? powerOffMode = null) { 
-            if (monitor.Type == MonitorType.DDC) {
-                // 睡眠唤醒后显示器句柄可能已变化，尝试刷新句柄
-                IntPtr actualHandle = monitor.Handle;
-                if (RefreshMonitorHandleCallback != null && !string.IsNullOrEmpty(monitor.UniqueId)) {
-                    IntPtr refreshedHandle = RefreshMonitorHandleCallback(monitor.UniqueId);
-                    if (refreshedHandle != IntPtr.Zero) {
-                        actualHandle = refreshedHandle;
+            if (monitor.Type != MonitorType.DDC) return;
+
+            if (turnOn) {
+                // 先广播 SC_MONITORPOWER(-1)，辅助系统退出显示器关闭/空闲状态
+                // （参考 Twinkle Tray：部分未唤醒的副屏仅靠 DDC 写入无法拉起）
+                try {
+                    NativeMethods.PostMessage(NativeMethods.HWND_BROADCAST, NativeMethods.WM_SYSCOMMAND,
+                        (IntPtr)NativeMethods.SC_MONITORPOWER, (IntPtr)(-1));
+                } catch { }
+
+                // 未唤醒显示器首次 DDC 写入常因 I²C 瞬态错误失败（参考 Twinkle Tray 的重试实现）：
+                // 带间隔重试，且每次失败后重新枚举句柄再写
+                for (int attempt = 0; attempt < 4; attempt++) {
+                    if (attempt > 0) Thread.Sleep(300);
+
+                    IntPtr handle = monitor.Handle;
+                    if (RefreshMonitorHandleCallback != null && !string.IsNullOrEmpty(monitor.UniqueId)) {
+                        IntPtr refreshedHandle = RefreshMonitorHandleCallback(monitor.UniqueId);
+                        if (refreshedHandle != IntPtr.Zero) {
+                            handle = refreshedHandle;
+                            monitor.Handle = refreshedHandle;
+                        }
                     }
+                    if (handle == IntPtr.Zero) continue;
+
+                    try {
+                        if (NativeMethods.SetVCPFeature(handle, 0xD6, 0x01u)) return;
+                    } catch { }
                 }
-                
-                if (turnOn) {
-                    NativeMethods.SetVCPFeature(actualHandle, 0xD6, 0x01u);
-                } else {
-                    int powerMode = powerOffMode ?? AppConfig.Load().PowerOffMode;
-                    if (powerMode != 5) powerMode = 4;
-                    NativeMethods.SetVCPFeature(actualHandle, 0xD6, (uint)powerMode); 
+                return;
+            }
+
+            // 关闭显示器：睡眠唤醒后显示器句柄可能已变化，尝试刷新句柄
+            IntPtr actualHandle = monitor.Handle;
+            if (RefreshMonitorHandleCallback != null && !string.IsNullOrEmpty(monitor.UniqueId)) {
+                IntPtr refreshedHandle = RefreshMonitorHandleCallback(monitor.UniqueId);
+                if (refreshedHandle != IntPtr.Zero) {
+                    actualHandle = refreshedHandle;
+                    monitor.Handle = refreshedHandle;
                 }
             }
+
+            int powerMode = powerOffMode ?? AppConfig.Load().PowerOffMode;
+            if (powerMode != 5) powerMode = 4;
+            NativeMethods.SetVCPFeature(actualHandle, 0xD6, (uint)powerMode); 
         }
 
         public static int GetVCPBrightness(IntPtr hMonitor) { 
@@ -1824,6 +1904,10 @@ namespace SimpleBrightness
         [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo); 
         [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, int wParam, int lParam); 
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); 
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF); 
+        public const uint WM_SYSCOMMAND = 0x0112; 
+        public const int SC_MONITORPOWER = 0xF170; 
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
         [DllImport("shell32.dll", SetLastError = true)]
         public static extern int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER identifier, out Rect iconLocation);

@@ -1679,6 +1679,9 @@ namespace SimpleBrightness
         private TitleBarButton _btnMenu;
         private TitleBarButton _btnClose;
         private ContextMenuStrip _contextMenu;
+        // 构造时可见显示器的 ID 顺序，供外部校验窗口列表是否过期（显示器断开重连后）
+        private readonly List<string> _visibleIds = new List<string>();
+        public IReadOnlyList<string> VisibleMonitorIds => _visibleIds;
         
         private bool IsMonitorHidden(MonitorInfo m, int index) {
             if (_config.HiddenMonitors.Contains(m.UniqueId)) return true;
@@ -1800,6 +1803,7 @@ namespace SimpleBrightness
                 idx++;
             }
             if (visibleMonitors.Count == 0) visibleMonitors = _monitors; 
+            _visibleIds.AddRange(visibleMonitors.Select(m => m.UniqueId));
             
             foreach (var m in visibleMonitors) {
                 RoundedCardPanel card = new RoundedCardPanel { 
